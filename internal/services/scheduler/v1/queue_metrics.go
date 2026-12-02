@@ -93,8 +93,7 @@ func (p *queueMetricsPoller) poll(ctx context.Context, tenantIds []uuid.UUID) {
 	// then deleted, like any other disappeared series
 	for tenantId := range p.knownQueueSizes {
 		if _, ok := activeTenants[tenantId]; !ok {
-			prometheus.TenantQueueBacklogObservedAt.DeleteLabelValues(tenantId.String())
-			p.applyQueueSizes(tenantId, nil)
+			p.applyQueueSizes(tenantId, nil, 0)
 		}
 	}
 
@@ -113,17 +112,12 @@ func (p *queueMetricsPoller) pollTenant(ctx context.Context, tenantId uuid.UUID)
 	sizes, err := p.tasks.GetQueueSizes(ctx, tenantId)
 
 	if err != nil {
-		prometheus.TenantQueueBacklogObservedAt.DeleteLabelValues(tenantIdStr)
+		prometheus.TenantQueueBacklogs.Invalidate(tenantIdStr)
 		p.l.Warn().Err(err).Str("tenant_id", tenantIdStr).Msg("could not poll queue sizes")
 		return
 	}
 
-	p.applyQueueSizes(tenantId, sizes)
-	if len(sizes) > 0 {
-		prometheus.TenantQueueBacklogObservedAt.WithLabelValues(tenantIdStr).Set(float64(observedAt))
-	} else {
-		prometheus.TenantQueueBacklogObservedAt.DeleteLabelValues(tenantIdStr)
-	}
+	p.applyQueueSizes(tenantId, sizes, observedAt)
 
 	metadata, err := p.tasks.GetQueueSizesByMetadata(ctx, tenantId)
 
@@ -135,28 +129,27 @@ func (p *queueMetricsPoller) pollTenant(ctx context.Context, tenantId uuid.UUID)
 	p.applyMetadataSizes(tenantId, metadata)
 }
 
-func (p *queueMetricsPoller) applyQueueSizes(tenantId uuid.UUID, rows []*sqlcv1.GetQueueSizesRow) {
-	tenantIdStr := tenantId.String()
+func (p *queueMetricsPoller) applyQueueSizes(tenantId uuid.UUID, rows []*sqlcv1.GetQueueSizesRow, observedAt int64) {
 	current := make(map[queueSizeKey]struct{}, len(rows))
+	backlog := make([]prometheus.QueueBacklog, 0, len(rows))
 
 	for _, row := range rows {
 		k := queueSizeKey{queue: row.Queue, workflowName: row.WorkflowName}
 		current[k] = struct{}{}
-		prometheus.TenantQueueSize.WithLabelValues(tenantIdStr, k.queue, k.workflowName).Set(float64(row.Count))
-		prometheus.TenantQueueOldestItemAge.WithLabelValues(tenantIdStr, k.queue, k.workflowName).Set(row.OldestAgeSeconds)
+		backlog = append(backlog, prometheus.QueueBacklog{
+			Queue: k.queue, WorkflowName: k.workflowName, Count: row.Count, OldestAgeSeconds: row.OldestAgeSeconds,
+		})
 	}
 
-	zeroed, deleted, next := diffStaleSeries(p.knownQueueSizes[tenantId], current)
+	zeroed, _, next := diffStaleSeries(p.knownQueueSizes[tenantId], current)
 
 	for _, k := range zeroed {
-		prometheus.TenantQueueSize.WithLabelValues(tenantIdStr, k.queue, k.workflowName).Set(0)
-		prometheus.TenantQueueOldestItemAge.WithLabelValues(tenantIdStr, k.queue, k.workflowName).Set(0)
+		backlog = append(backlog, prometheus.QueueBacklog{Queue: k.queue, WorkflowName: k.workflowName})
 	}
-
-	for _, k := range deleted {
-		prometheus.TenantQueueSize.DeleteLabelValues(tenantIdStr, k.queue, k.workflowName)
-		prometheus.TenantQueueOldestItemAge.DeleteLabelValues(tenantIdStr, k.queue, k.workflowName)
+	if len(rows) == 0 {
+		observedAt = 0
 	}
+	prometheus.TenantQueueBacklogs.Set(tenantId.String(), backlog, observedAt)
 
 	if len(next) == 0 {
 		delete(p.knownQueueSizes, tenantId)

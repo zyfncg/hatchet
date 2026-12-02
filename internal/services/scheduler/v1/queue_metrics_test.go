@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	promclient "github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,44 +74,44 @@ func TestDiffStaleSeries(t *testing.T) {
 	})
 }
 
-// collectGaugeSeries gathers a gauge vec and returns the series for the given tenant,
+// collectGaugeSeries gathers the named gauge and returns the series for the given tenant,
 // keyed by the non-tenant labels rendered as "name=value" pairs sorted by label name.
-func collectGaugeSeries(t *testing.T, vec *promclient.GaugeVec, tenantId string) map[string]float64 {
+func collectGaugeSeries(t *testing.T, name prometheus.TenantHatchetMetric, tenantId string) map[string]float64 {
 	t.Helper()
-
-	ch := make(chan promclient.Metric, 1024)
-	vec.Collect(ch)
-	close(ch)
-
+	families, err := promclient.DefaultGatherer.Gather()
+	require.NoError(t, err)
 	series := make(map[string]float64)
-
-	for metric := range ch {
-		m := &dto.Metric{}
-		require.NoError(t, metric.Write(m))
-
-		labels := make(map[string]string, len(m.Label))
-		for _, pair := range m.Label {
-			labels[pair.GetName()] = pair.GetValue()
-		}
-
-		if labels["tenant_id"] != tenantId {
+	for _, family := range families {
+		if family.GetName() != string(name) {
 			continue
 		}
+		for _, m := range family.GetMetric() {
 
-		delete(labels, "tenant_id")
+			labels := make(map[string]string, len(m.Label))
+			for _, pair := range m.Label {
+				labels[pair.GetName()] = pair.GetValue()
+			}
 
-		names := make([]string, 0, len(labels))
-		for name := range labels {
-			names = append(names, name)
+			if labels["tenant_id"] != tenantId {
+				continue
+			}
+
+			delete(labels, "tenant_id")
+
+			names := make([]string, 0, len(labels))
+			for name := range labels {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+
+			pairs := make([]string, 0, len(names))
+			for _, name := range names {
+				pairs = append(pairs, name+"="+labels[name])
+			}
+
+			series[strings.Join(pairs, ",")] = m.GetGauge().GetValue()
 		}
-		sort.Strings(names)
-
-		pairs := make([]string, 0, len(names))
-		for _, name := range names {
-			pairs = append(pairs, name+"="+labels[name])
-		}
-
-		series[strings.Join(pairs, ",")] = m.GetGauge().GetValue()
+		break
 	}
 
 	return series
@@ -128,30 +127,30 @@ func TestQueueMetricsPollerLifecycle(t *testing.T) {
 	// a reported backlog sets the gauges
 	p.applyQueueSizes(tenantId, []*sqlcv1.GetQueueSizesRow{
 		{Queue: "default", WorkflowName: "my-workflow", Count: 5, OldestAgeSeconds: 12.5},
-	})
+	}, 100)
 	p.applyMetadataSizes(tenantId, []*sqlcv1.GetQueueSizesByMetadataRow{
 		{Queue: "default", Key: "prom_product", Value: "search", Count: 3},
 	})
 
-	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 5}, collectGaugeSeries(t, prometheus.TenantQueueSize, tenantIdStr))
-	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 12.5}, collectGaugeSeries(t, prometheus.TenantQueueOldestItemAge, tenantIdStr))
-	assert.Equal(t, map[string]float64{"key=prom_product,queue=default,value=search": 3}, collectGaugeSeries(t, prometheus.TenantQueueSizeByMetadata, tenantIdStr))
+	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 5}, collectGaugeSeries(t, prometheus.TenantQueueSizeTotal, tenantIdStr))
+	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 12.5}, collectGaugeSeries(t, prometheus.TenantQueueOldestItemAgeSeconds, tenantIdStr))
+	assert.Equal(t, map[string]float64{"key=prom_product,queue=default,value=search": 3}, collectGaugeSeries(t, prometheus.TenantAdditionalMetadataQueueSize, tenantIdStr))
 
 	// a drained queue reports zero for one poll
-	p.applyQueueSizes(tenantId, nil)
+	p.applyQueueSizes(tenantId, nil, 0)
 	p.applyMetadataSizes(tenantId, nil)
 
-	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 0}, collectGaugeSeries(t, prometheus.TenantQueueSize, tenantIdStr))
-	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 0}, collectGaugeSeries(t, prometheus.TenantQueueOldestItemAge, tenantIdStr))
-	assert.Equal(t, map[string]float64{"key=prom_product,queue=default,value=search": 0}, collectGaugeSeries(t, prometheus.TenantQueueSizeByMetadata, tenantIdStr))
+	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 0}, collectGaugeSeries(t, prometheus.TenantQueueSizeTotal, tenantIdStr))
+	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 0}, collectGaugeSeries(t, prometheus.TenantQueueOldestItemAgeSeconds, tenantIdStr))
+	assert.Equal(t, map[string]float64{"key=prom_product,queue=default,value=search": 0}, collectGaugeSeries(t, prometheus.TenantAdditionalMetadataQueueSize, tenantIdStr))
 
 	// and is deleted on the poll after
-	p.applyQueueSizes(tenantId, nil)
+	p.applyQueueSizes(tenantId, nil, 0)
 	p.applyMetadataSizes(tenantId, nil)
 
-	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueSize, tenantIdStr))
-	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueOldestItemAge, tenantIdStr))
-	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueSizeByMetadata, tenantIdStr))
+	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueSizeTotal, tenantIdStr))
+	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueOldestItemAgeSeconds, tenantIdStr))
+	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantAdditionalMetadataQueueSize, tenantIdStr))
 	assert.Empty(t, p.knownQueueSizes)
 	assert.Empty(t, p.knownMetadataSizes)
 }
@@ -178,12 +177,8 @@ func TestQueueBacklogObservationRequiresSuccessfulRead(t *testing.T) {
 	p := newQueueMetricsPoller(repo, &l)
 	tenant := uuid.New()
 	tenantLabel := tenant.String()
-	metric := prometheus.TenantQueueBacklogObservedAt
-	t.Cleanup(func() {
-		metric.DeleteLabelValues(tenantLabel)
-		prometheus.TenantQueueSize.DeleteLabelValues(tenantLabel, "test-queue", "test-workflow")
-		prometheus.TenantQueueOldestItemAge.DeleteLabelValues(tenantLabel, "test-queue", "test-workflow")
-	})
+	metric := prometheus.TenantQueueBacklogObservedAtSeconds
+	t.Cleanup(func() { prometheus.TenantQueueBacklogs.Set(tenantLabel, nil, 0) })
 
 	started := time.Now().Unix()
 	p.pollTenant(context.Background(), tenant)
@@ -196,7 +191,7 @@ func TestQueueBacklogObservationRequiresSuccessfulRead(t *testing.T) {
 	p.pollTenant(context.Background(), tenant)
 	assert.Empty(t, collectGaugeSeries(t, metric, tenantLabel))
 	assert.Equal(t, map[string]float64{"queue=test-queue,workflow_name=test-workflow": 0},
-		collectGaugeSeries(t, prometheus.TenantQueueSize, tenantLabel))
+		collectGaugeSeries(t, prometheus.TenantQueueSizeTotal, tenantLabel))
 
 	repo.err = nil
 	p.pollTenant(context.Background(), tenant)
@@ -219,7 +214,7 @@ func TestQueueMetricsPollerDropsUnprefixedMetadataKeys(t *testing.T) {
 		{Queue: "default", Key: "prom_pool", Value: "gpu", Count: 2},
 	})
 
-	assert.Equal(t, map[string]float64{"key=prom_pool,queue=default,value=gpu": 2}, collectGaugeSeries(t, prometheus.TenantQueueSizeByMetadata, tenantIdStr))
+	assert.Equal(t, map[string]float64{"key=prom_pool,queue=default,value=gpu": 2}, collectGaugeSeries(t, prometheus.TenantAdditionalMetadataQueueSize, tenantIdStr))
 	assert.Equal(t, map[metadataQueueSizeKey]bool{{queue: "default", key: "prom_pool", value: "gpu"}: true}, p.knownMetadataSizes[tenantId])
 
 	// drain so this test leaves no series behind for others reading the global gauge
@@ -236,7 +231,7 @@ func TestQueueMetricsPollerDrainsRemovedTenants(t *testing.T) {
 
 	p.applyQueueSizes(tenantId, []*sqlcv1.GetQueueSizesRow{
 		{Queue: "default", WorkflowName: "my-workflow", Count: 2},
-	})
+	}, 100)
 	p.applyMetadataSizes(tenantId, []*sqlcv1.GetQueueSizesByMetadataRow{
 		{Queue: "default", Key: "prom_product", Value: "search", Count: 2},
 	})
@@ -245,11 +240,11 @@ func TestQueueMetricsPollerDrainsRemovedTenants(t *testing.T) {
 	// polling no tenants never touches the task repository (which is nil here).
 	p.poll(context.Background(), nil)
 
-	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 0}, collectGaugeSeries(t, prometheus.TenantQueueSize, tenantIdStr))
-	assert.Equal(t, map[string]float64{"key=prom_product,queue=default,value=search": 0}, collectGaugeSeries(t, prometheus.TenantQueueSizeByMetadata, tenantIdStr))
+	assert.Equal(t, map[string]float64{"queue=default,workflow_name=my-workflow": 0}, collectGaugeSeries(t, prometheus.TenantQueueSizeTotal, tenantIdStr))
+	assert.Equal(t, map[string]float64{"key=prom_product,queue=default,value=search": 0}, collectGaugeSeries(t, prometheus.TenantAdditionalMetadataQueueSize, tenantIdStr))
 
 	p.poll(context.Background(), nil)
 
-	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueSize, tenantIdStr))
-	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueSizeByMetadata, tenantIdStr))
+	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueSizeTotal, tenantIdStr))
+	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantAdditionalMetadataQueueSize, tenantIdStr))
 }
