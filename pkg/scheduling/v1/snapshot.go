@@ -74,6 +74,7 @@ func (s *Scheduler) getSnapshotInput(ctx context.Context) (*SnapshotInput, bool)
 // buildSnapshotInput runs on the run loop.
 func (s *Scheduler) buildSnapshotInput() *SnapshotInput {
 	res := &SnapshotInput{
+		ObservedAt:                  time.Now().Unix(),
 		Workers:                     make(map[uuid.UUID]*WorkerCp, len(s.workers)),
 		Queues:                      make([]string, 0, len(s.queues)),
 		WorkerSlotUtilization:       make(map[uuid.UUID]*SlotUtilization, len(s.workers)),

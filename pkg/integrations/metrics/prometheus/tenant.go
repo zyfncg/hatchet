@@ -37,6 +37,8 @@ const (
 	TenantQueueWorkerSlotsTotal                 TenantHatchetMetric = "hatchet_tenant_queue_worker_slots"
 	TenantQueueUsedWorkerSlotsTotal             TenantHatchetMetric = "hatchet_tenant_queue_used_worker_slots"
 	TenantQueueAvailableWorkerSlotsTotal        TenantHatchetMetric = "hatchet_tenant_queue_available_worker_slots"
+	TenantWorkerSlotObservedAtSeconds           TenantHatchetMetric = "hatchet_tenant_worker_slot_snapshot_observed_at_seconds"
+	TenantQueueSlotObservedAtSeconds            TenantHatchetMetric = "hatchet_tenant_queue_slot_snapshot_observed_at_seconds"
 	TenantAdditionalMetadataQueueSize           TenantHatchetMetric = "hatchet_tenant_additional_metadata_queue_size"
 )
 
@@ -154,30 +156,6 @@ var (
 		Help: "The total number of tasks that were reassigned to a worker",
 	}, []string{"tenant_id"})
 
-	TenantWorkerSlots = promauto.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: string(TenantWorkerSlotsTotal),
-			Help: "Total number of slots per worker pool",
-		},
-		[]string{"tenant_id", "worker_id", "worker_name"},
-	)
-
-	TenantUsedWorkerSlots = promauto.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: string(TenantUsedWorkerSlotsTotal),
-			Help: "Number of used slots per worker pool",
-		},
-		[]string{"tenant_id", "worker_id", "worker_name"},
-	)
-
-	TenantAvailableWorkerSlots = promauto.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: string(TenantAvailableWorkerSlotsTotal),
-			Help: "Number of available slots per worker pool",
-		},
-		[]string{"tenant_id", "worker_id", "worker_name"},
-	)
-
 	TenantWorkerLabelSlots = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: string(TenantWorkerLabelSlotsTotal),
@@ -200,38 +178,6 @@ var (
 			Help: "Number of available slots of the given slot type across workers with the given worker label pair",
 		},
 		[]string{"tenant_id", "label_key", "label_value", "slot_type"},
-	)
-
-	TenantQueueActiveWorkers = promauto.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: string(TenantQueueActiveWorkersTotal),
-			Help: "Number of active workers per queue",
-		},
-		[]string{"tenant_id", "queue"},
-	)
-
-	TenantQueueWorkerSlots = promauto.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: string(TenantQueueWorkerSlotsTotal),
-			Help: "Total number of worker slots per queue",
-		},
-		[]string{"tenant_id", "queue"},
-	)
-
-	TenantQueueUsedWorkerSlots = promauto.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: string(TenantQueueUsedWorkerSlotsTotal),
-			Help: "Number of used worker slots per queue",
-		},
-		[]string{"tenant_id", "queue"},
-	)
-
-	TenantQueueAvailableWorkerSlots = promauto.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: string(TenantQueueAvailableWorkerSlotsTotal),
-			Help: "Number of available worker slots per queue",
-		},
-		[]string{"tenant_id", "queue"},
 	)
 
 	TenantQueueSizeByMetadata = promauto.NewGaugeVec(

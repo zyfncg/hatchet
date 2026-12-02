@@ -311,29 +311,30 @@ func TestPrometheusExtensionCleanupTenantDeletesLabelPairs(t *testing.T) {
 	require.Empty(t, collectLabelPairSeries(t, prometheus.TenantWorkerLabelSlots, otherTenantId.String()))
 }
 
-func collectQueueSeries(t *testing.T, vec *promclient.GaugeVec, tenantId string) map[string]float64 {
+func collectQueueSeries(t *testing.T, name prometheus.TenantHatchetMetric, tenantId string) map[string]float64 {
 	t.Helper()
-
-	ch := make(chan promclient.Metric, 1024)
-	vec.Collect(ch)
-	close(ch)
-
+	families, err := promclient.DefaultGatherer.Gather()
+	require.NoError(t, err)
 	out := make(map[string]float64)
-
-	for m := range ch {
-		var d dto.Metric
-		require.NoError(t, m.Write(&d))
-
-		labels := make(map[string]string, len(d.Label))
-		for _, lp := range d.Label {
-			labels[lp.GetName()] = lp.GetValue()
-		}
-
-		if labels["tenant_id"] != tenantId {
+	for _, family := range families {
+		if family.GetName() != string(name) {
 			continue
 		}
-
-		out[labels["queue"]] = d.GetGauge().GetValue()
+		for _, m := range family.GetMetric() {
+			var tenant, queue string
+			for _, label := range m.GetLabel() {
+				switch label.GetName() {
+				case "tenant_id":
+					tenant = label.GetValue()
+				case "queue":
+					queue = label.GetValue()
+				}
+			}
+			if tenant == tenantId {
+				out[queue] = m.GetGauge().GetValue()
+			}
+		}
+		break
 	}
 
 	return out
@@ -367,6 +368,7 @@ func TestPrometheusExtensionAggregatesWorkersAndSlotsByQueue(t *testing.T) {
 
 	in := snapshotInput(workers, utilizationByType)
 	in.Queues = []string{"queue-a:run", "queue-empty:run"}
+	in.ObservedAt = 100
 
 	ext.ReportSnapshot(context.Background(), tenantId, in)
 
@@ -374,27 +376,36 @@ func TestPrometheusExtensionAggregatesWorkersAndSlotsByQueue(t *testing.T) {
 		"queue-a:run":     2,
 		"queue-b:run":     1,
 		"queue-empty:run": 0,
-	}, collectQueueSeries(t, prometheus.TenantQueueActiveWorkers, tenantId.String()))
+	}, collectQueueSeries(t, prometheus.TenantQueueActiveWorkersTotal, tenantId.String()))
 
 	require.Equal(t, map[string]float64{
 		"queue-a:run":     2,
 		"queue-b:run":     1,
 		"queue-empty:run": 0,
-	}, collectQueueSeries(t, prometheus.TenantQueueWorkerSlots, tenantId.String()))
+	}, collectQueueSeries(t, prometheus.TenantQueueWorkerSlotsTotal, tenantId.String()))
 
 	require.Equal(t, map[string]float64{
 		"queue-a:run":     1,
 		"queue-b:run":     1,
 		"queue-empty:run": 0,
-	}, collectQueueSeries(t, prometheus.TenantQueueUsedWorkerSlots, tenantId.String()))
+	}, collectQueueSeries(t, prometheus.TenantQueueUsedWorkerSlotsTotal, tenantId.String()))
 
 	require.Equal(t, map[string]float64{
 		"queue-a:run":     1,
 		"queue-b:run":     0,
 		"queue-empty:run": 0,
-	}, collectQueueSeries(t, prometheus.TenantQueueAvailableWorkerSlots, tenantId.String()))
+	}, collectQueueSeries(t, prometheus.TenantQueueAvailableWorkerSlotsTotal, tenantId.String()))
+
+	cold := snapshotInput(workers, map[uuid.UUID]map[string]*SlotUtilization{worker1: {}, worker2: {}})
+	cold.Queues = in.Queues
+	cold.ObservedAt = 130
+	ext.ReportSnapshot(context.Background(), tenantId, cold)
+	require.Equal(t, map[string]float64{"queue-a:run": 100, "queue-b:run": 100, "queue-empty:run": 130},
+		collectQueueSeries(t, prometheus.TenantQueueSlotObservedAtSeconds, tenantId.String()))
+	require.Equal(t, int64(100), ext.tenantIdToWorkerSlots[tenantId][WorkerPromLabels{ID: worker1, Name: "worker-1"}].ObservedAt)
 
 	require.NoError(t, ext.CleanupTenant(tenantId))
-	require.Empty(t, collectQueueSeries(t, prometheus.TenantQueueActiveWorkers, tenantId.String()))
-	require.Empty(t, collectQueueSeries(t, prometheus.TenantQueueUsedWorkerSlots, tenantId.String()))
+	require.Empty(t, collectQueueSeries(t, prometheus.TenantQueueActiveWorkersTotal, tenantId.String()))
+	require.Empty(t, collectQueueSeries(t, prometheus.TenantQueueUsedWorkerSlotsTotal, tenantId.String()))
+	require.Empty(t, collectQueueSeries(t, prometheus.TenantQueueSlotObservedAtSeconds, tenantId.String()))
 }

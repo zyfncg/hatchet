@@ -13,22 +13,22 @@ import (
 )
 
 type PrometheusExtension struct {
-	mu                     sync.RWMutex
-	tenants                map[uuid.UUID]*sqlcv1.Tenant
-	tenantIdToWorkerLabels map[uuid.UUID]map[WorkerPromLabels]struct{}
-	tenantIdToLabelPairs   map[uuid.UUID]map[LabelPairPromLabels]struct{}
-	tenantIdToQueues       map[uuid.UUID]map[string]struct{}
+	mu                    sync.RWMutex
+	tenants               map[uuid.UUID]*sqlcv1.Tenant
+	tenantIdToWorkerSlots map[uuid.UUID]map[WorkerPromLabels]prometheus.SlotCounts
+	tenantIdToLabelPairs  map[uuid.UUID]map[LabelPairPromLabels]struct{}
+	tenantIdToQueueSlots  map[uuid.UUID]map[string]prometheus.QueueSlotSample
 
 	promGate *prometheus.Gate
 }
 
 func NewPrometheusExtension(promGate *prometheus.Gate) *PrometheusExtension {
 	return &PrometheusExtension{
-		tenants:                make(map[uuid.UUID]*sqlcv1.Tenant),
-		tenantIdToWorkerLabels: make(map[uuid.UUID]map[WorkerPromLabels]struct{}),
-		tenantIdToLabelPairs:   make(map[uuid.UUID]map[LabelPairPromLabels]struct{}),
-		tenantIdToQueues:       make(map[uuid.UUID]map[string]struct{}),
-		promGate:               promGate,
+		tenants:               make(map[uuid.UUID]*sqlcv1.Tenant),
+		tenantIdToWorkerSlots: make(map[uuid.UUID]map[WorkerPromLabels]prometheus.SlotCounts),
+		tenantIdToLabelPairs:  make(map[uuid.UUID]map[LabelPairPromLabels]struct{}),
+		tenantIdToQueueSlots:  make(map[uuid.UUID]map[string]prometheus.QueueSlotSample),
+		promGate:              promGate,
 	}
 }
 
@@ -41,10 +41,7 @@ func (p *PrometheusExtension) SetTenants(tenants []*sqlcv1.Tenant) {
 	}
 }
 
-type WorkerPromLabels struct {
-	ID   uuid.UUID
-	Name string
-}
+type WorkerPromLabels = prometheus.WorkerSlotIdentity
 
 type WorkerLabelPair struct {
 	Key   string
@@ -198,16 +195,6 @@ func (p *PrometheusExtension) ReportSnapshot(ctx context.Context, tenantId uuid.
 		}
 	}
 
-	if known, ok := p.tenantIdToWorkerLabels[tenantId]; ok {
-		for labels := range known {
-			if _, stillActive := workerPromLabelsToSlotData[labels]; !stillActive {
-				prometheus.TenantWorkerSlots.DeleteLabelValues(tenantIdStr, labels.ID.String(), labels.Name)
-				prometheus.TenantUsedWorkerSlots.DeleteLabelValues(tenantIdStr, labels.ID.String(), labels.Name)
-				prometheus.TenantAvailableWorkerSlots.DeleteLabelValues(tenantIdStr, labels.ID.String(), labels.Name)
-			}
-		}
-	}
-
 	if known, ok := p.tenantIdToLabelPairs[tenantId]; ok {
 		for pair := range known {
 			if _, stillActive := labelPairsToSlotData[pair]; !stillActive {
@@ -218,27 +205,18 @@ func (p *PrometheusExtension) ReportSnapshot(ctx context.Context, tenantId uuid.
 		}
 	}
 
-	currentWorkers := make(map[WorkerPromLabels]struct{}, len(workerPromLabelsToSlotData))
+	previousWorkers := p.tenantIdToWorkerSlots[tenantId]
+	currentWorkers := make(map[WorkerPromLabels]prometheus.SlotCounts, len(workerPromLabelsToSlotData))
 	for promLabels, utilization := range workerPromLabelsToSlotData {
-		currentWorkers[promLabels] = struct{}{}
-
-		usedSlots := float64(utilization.UtilizedSlots)
-		availableSlots := float64(utilization.NonUtilizedSlots)
-
 		// Skip setting gauge values for workers with no slots yet to avoid reporting
 		// transient 0-slot state between worker registration and slot replenishment.
-		// Previous non-zero values are preserved until the worker is replenished or removed.
-		if usedSlots+availableSlots == 0 {
-			continue
+		if tenantMetricsEnabled && utilization.UtilizedSlots+utilization.NonUtilizedSlots > 0 {
+			currentWorkers[promLabels] = prometheus.SlotCounts{
+				Used: utilization.UtilizedSlots, Available: utilization.NonUtilizedSlots, ObservedAt: input.ObservedAt,
+			}
+		} else if previous, ok := previousWorkers[promLabels]; ok {
+			currentWorkers[promLabels] = previous
 		}
-
-		if !tenantMetricsEnabled {
-			continue
-		}
-
-		prometheus.TenantWorkerSlots.WithLabelValues(tenantIdStr, promLabels.ID.String(), promLabels.Name).Set(usedSlots + availableSlots)
-		prometheus.TenantUsedWorkerSlots.WithLabelValues(tenantIdStr, promLabels.ID.String(), promLabels.Name).Set(usedSlots)
-		prometheus.TenantAvailableWorkerSlots.WithLabelValues(tenantIdStr, promLabels.ID.String(), promLabels.Name).Set(availableSlots)
 	}
 
 	currentPairs := make(map[LabelPairPromLabels]struct{}, len(labelPairsToSlotData))
@@ -263,49 +241,38 @@ func (p *PrometheusExtension) ReportSnapshot(ctx context.Context, tenantId uuid.
 		prometheus.TenantAvailableWorkerLabelSlots.WithLabelValues(tenantIdStr, pair.Key, pair.Value, pair.SlotType).Set(availableSlots)
 	}
 
-	p.tenantIdToWorkerLabels[tenantId] = currentWorkers
+	p.tenantIdToWorkerSlots[tenantId] = currentWorkers
 	p.tenantIdToLabelPairs[tenantId] = currentPairs
 
 	// When workers are present but none has loaded its action set yet (between
 	// initial worker discovery and the first replenish cycle), skip updating per-queue
 	// gauges so leased queues do not transiently report 0 active workers.
+	previousQueues := p.tenantIdToQueueSlots[tenantId]
+	currentQueues := previousQueues
 	if len(input.Workers) == 0 || workersWithActions > 0 {
-		if known, ok := p.tenantIdToQueues[tenantId]; ok {
-			for queueName := range known {
-				if _, stillActive := queueToSlotData[queueName]; !stillActive {
-					prometheus.TenantQueueActiveWorkers.DeleteLabelValues(tenantIdStr, queueName)
-					prometheus.TenantQueueWorkerSlots.DeleteLabelValues(tenantIdStr, queueName)
-					prometheus.TenantQueueUsedWorkerSlots.DeleteLabelValues(tenantIdStr, queueName)
-					prometheus.TenantQueueAvailableWorkerSlots.DeleteLabelValues(tenantIdStr, queueName)
-				}
-			}
-		}
-
-		currentQueues := make(map[string]struct{}, len(queueToSlotData))
+		currentQueues = make(map[string]prometheus.QueueSlotSample, len(queueToSlotData))
 		for queueName, qData := range queueToSlotData {
-			currentQueues[queueName] = struct{}{}
-
 			if !tenantMetricsEnabled {
+				if previous, ok := previousQueues[queueName]; ok {
+					currentQueues[queueName] = previous
+				}
 				continue
 			}
-
-			prometheus.TenantQueueActiveWorkers.WithLabelValues(tenantIdStr, queueName).Set(float64(qData.ActiveWorkers))
 
 			// Preserve previous slot values during transient replenishment gaps when
-			// active workers exist on the queue but none has warmed slots yet.
-			if qData.ActiveWorkers > 0 && !qData.HasWarmedWorker {
-				continue
+			// active workers exist on the queue but none has warmed slots yet. The
+			// retained values keep their original observation timestamp.
+			sample := prometheus.QueueSlotSample{ActiveWorkers: qData.ActiveWorkers, Slots: previousQueues[queueName].Slots}
+			if qData.ActiveWorkers == 0 || qData.HasWarmedWorker {
+				sample.Slots = &prometheus.SlotCounts{
+					Used: qData.UtilizedSlots, Available: qData.NonUtilizedSlots, ObservedAt: input.ObservedAt,
+				}
 			}
-
-			usedSlots := float64(qData.UtilizedSlots)
-			availableSlots := float64(qData.NonUtilizedSlots)
-			prometheus.TenantQueueWorkerSlots.WithLabelValues(tenantIdStr, queueName).Set(usedSlots + availableSlots)
-			prometheus.TenantQueueUsedWorkerSlots.WithLabelValues(tenantIdStr, queueName).Set(usedSlots)
-			prometheus.TenantQueueAvailableWorkerSlots.WithLabelValues(tenantIdStr, queueName).Set(availableSlots)
+			currentQueues[queueName] = sample
 		}
-
-		p.tenantIdToQueues[tenantId] = currentQueues
 	}
+	p.tenantIdToQueueSlots[tenantId] = currentQueues
+	prometheus.TenantSlotSnapshots.Set(tenantIdStr, currentWorkers, currentQueues)
 }
 
 func (p *PrometheusExtension) PostAssign(tenantId uuid.UUID, input *PostAssignInput) {}
@@ -313,15 +280,9 @@ func (p *PrometheusExtension) PostAssign(tenantId uuid.UUID, input *PostAssignIn
 func (p *PrometheusExtension) deleteGaugesForTenant(tenantId uuid.UUID) {
 	tenantIdStr := tenantId.String()
 
-	if known, ok := p.tenantIdToWorkerLabels[tenantId]; ok {
-		for labels := range known {
-			prometheus.TenantWorkerSlots.DeleteLabelValues(tenantIdStr, labels.ID.String(), labels.Name)
-			prometheus.TenantUsedWorkerSlots.DeleteLabelValues(tenantIdStr, labels.ID.String(), labels.Name)
-			prometheus.TenantAvailableWorkerSlots.DeleteLabelValues(tenantIdStr, labels.ID.String(), labels.Name)
-		}
-
-		delete(p.tenantIdToWorkerLabels, tenantId)
-	}
+	prometheus.TenantSlotSnapshots.Set(tenantIdStr, nil, nil)
+	delete(p.tenantIdToWorkerSlots, tenantId)
+	delete(p.tenantIdToQueueSlots, tenantId)
 
 	if known, ok := p.tenantIdToLabelPairs[tenantId]; ok {
 		for pair := range known {
@@ -331,17 +292,6 @@ func (p *PrometheusExtension) deleteGaugesForTenant(tenantId uuid.UUID) {
 		}
 
 		delete(p.tenantIdToLabelPairs, tenantId)
-	}
-
-	if known, ok := p.tenantIdToQueues[tenantId]; ok {
-		for queueName := range known {
-			prometheus.TenantQueueActiveWorkers.DeleteLabelValues(tenantIdStr, queueName)
-			prometheus.TenantQueueWorkerSlots.DeleteLabelValues(tenantIdStr, queueName)
-			prometheus.TenantQueueUsedWorkerSlots.DeleteLabelValues(tenantIdStr, queueName)
-			prometheus.TenantQueueAvailableWorkerSlots.DeleteLabelValues(tenantIdStr, queueName)
-		}
-
-		delete(p.tenantIdToQueues, tenantId)
 	}
 
 	delete(p.tenants, tenantId)
@@ -359,7 +309,7 @@ func (p *PrometheusExtension) Cleanup() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	for tenantId := range p.tenantIdToWorkerLabels {
+	for tenantId := range p.tenantIdToWorkerSlots {
 		p.deleteGaugesForTenant(tenantId)
 	}
 
@@ -367,13 +317,13 @@ func (p *PrometheusExtension) Cleanup() error {
 		p.deleteGaugesForTenant(tenantId)
 	}
 
-	for tenantId := range p.tenantIdToQueues {
+	for tenantId := range p.tenantIdToQueueSlots {
 		p.deleteGaugesForTenant(tenantId)
 	}
 
 	p.tenants = make(map[uuid.UUID]*sqlcv1.Tenant)
-	p.tenantIdToWorkerLabels = make(map[uuid.UUID]map[WorkerPromLabels]struct{})
+	p.tenantIdToWorkerSlots = make(map[uuid.UUID]map[WorkerPromLabels]prometheus.SlotCounts)
 	p.tenantIdToLabelPairs = make(map[uuid.UUID]map[LabelPairPromLabels]struct{})
-	p.tenantIdToQueues = make(map[uuid.UUID]map[string]struct{})
+	p.tenantIdToQueueSlots = make(map[uuid.UUID]map[string]prometheus.QueueSlotSample)
 	return nil
 }

@@ -17,7 +17,8 @@ type PostAssignInput struct {
 }
 
 type SnapshotInput struct {
-	Workers map[uuid.UUID]*WorkerCp
+	ObservedAt int64
+	Workers    map[uuid.UUID]*WorkerCp
 
 	// Queues is the set of queue names leased by the scheduler for the tenant.
 	Queues []string
