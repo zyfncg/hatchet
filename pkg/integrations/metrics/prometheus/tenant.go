@@ -31,6 +31,7 @@ const (
 	TenantAvailableWorkerLabelSlotsTotal        TenantHatchetMetric = "hatchet_tenant_available_worker_label_slots"
 	TenantWorkerLabelSlotsTotal                 TenantHatchetMetric = "hatchet_tenant_worker_label_slots"
 	TenantQueueSizeTotal                        TenantHatchetMetric = "hatchet_tenant_queue_size"
+	TenantQueueBacklogObservedAtSeconds         TenantHatchetMetric = "hatchet_tenant_queue_backlog_observed_at_seconds"
 	TenantQueueOldestItemAgeSeconds             TenantHatchetMetric = "hatchet_tenant_queue_oldest_item_age_seconds"
 	TenantQueueActiveWorkersTotal               TenantHatchetMetric = "hatchet_tenant_queue_active_workers"
 	TenantQueueWorkerSlotsTotal                 TenantHatchetMetric = "hatchet_tenant_queue_worker_slots"
@@ -207,6 +208,14 @@ var (
 			Help: "Number of queued items per queue and workflow",
 		},
 		[]string{"tenant_id", "queue", "workflow_name"},
+	)
+
+	TenantQueueBacklogObservedAt = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: string(TenantQueueBacklogObservedAtSeconds),
+			Help: "Unix time in seconds at the start of the latest successful queue backlog read",
+		},
+		[]string{"tenant_id"},
 	)
 
 	TenantQueueOldestItemAge = promauto.NewGaugeVec(

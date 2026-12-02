@@ -93,6 +93,7 @@ func (p *queueMetricsPoller) poll(ctx context.Context, tenantIds []uuid.UUID) {
 	// then deleted, like any other disappeared series
 	for tenantId := range p.knownQueueSizes {
 		if _, ok := activeTenants[tenantId]; !ok {
+			prometheus.TenantQueueBacklogObservedAt.DeleteLabelValues(tenantId.String())
 			p.applyQueueSizes(tenantId, nil)
 		}
 	}
@@ -107,19 +108,27 @@ func (p *queueMetricsPoller) poll(ctx context.Context, tenantIds []uuid.UUID) {
 // pollTenant queries and reports both queue size gauges for one tenant. On a query error
 // the tenant's previously-reported values are kept rather than reporting false zeroes.
 func (p *queueMetricsPoller) pollTenant(ctx context.Context, tenantId uuid.UUID) {
+	tenantIdStr := tenantId.String()
+	observedAt := time.Now().Unix()
 	sizes, err := p.tasks.GetQueueSizes(ctx, tenantId)
 
 	if err != nil {
-		p.l.Warn().Err(err).Str("tenant_id", tenantId.String()).Msg("could not poll queue sizes")
+		prometheus.TenantQueueBacklogObservedAt.DeleteLabelValues(tenantIdStr)
+		p.l.Warn().Err(err).Str("tenant_id", tenantIdStr).Msg("could not poll queue sizes")
 		return
 	}
 
 	p.applyQueueSizes(tenantId, sizes)
+	if len(sizes) > 0 {
+		prometheus.TenantQueueBacklogObservedAt.WithLabelValues(tenantIdStr).Set(float64(observedAt))
+	} else {
+		prometheus.TenantQueueBacklogObservedAt.DeleteLabelValues(tenantIdStr)
+	}
 
 	metadata, err := p.tasks.GetQueueSizesByMetadata(ctx, tenantId)
 
 	if err != nil {
-		p.l.Warn().Err(err).Str("tenant_id", tenantId.String()).Msg("could not poll queue sizes by additional metadata")
+		p.l.Warn().Err(err).Str("tenant_id", tenantIdStr).Msg("could not poll queue sizes by additional metadata")
 		return
 	}
 

@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	promclient "github.com/prometheus/client_golang/prometheus"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/hatchet-dev/hatchet/pkg/integrations/metrics/prometheus"
+	repov1 "github.com/hatchet-dev/hatchet/pkg/repository"
 	"github.com/hatchet-dev/hatchet/pkg/repository/sqlcv1"
 )
 
@@ -152,6 +154,55 @@ func TestQueueMetricsPollerLifecycle(t *testing.T) {
 	assert.Empty(t, collectGaugeSeries(t, prometheus.TenantQueueSizeByMetadata, tenantIdStr))
 	assert.Empty(t, p.knownQueueSizes)
 	assert.Empty(t, p.knownMetadataSizes)
+}
+
+type queueSizeTestRepository struct {
+	repov1.TaskRepository
+	err error
+}
+
+func (r *queueSizeTestRepository) GetQueueSizes(context.Context, uuid.UUID) ([]*sqlcv1.GetQueueSizesRow, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return []*sqlcv1.GetQueueSizesRow{{Queue: "test-queue", WorkflowName: "test-workflow"}}, nil
+}
+
+func (r *queueSizeTestRepository) GetQueueSizesByMetadata(context.Context, uuid.UUID) ([]*sqlcv1.GetQueueSizesByMetadataRow, error) {
+	return nil, nil
+}
+
+func TestQueueBacklogObservationRequiresSuccessfulRead(t *testing.T) {
+	l := zerolog.Nop()
+	repo := &queueSizeTestRepository{}
+	p := newQueueMetricsPoller(repo, &l)
+	tenant := uuid.New()
+	tenantLabel := tenant.String()
+	metric := prometheus.TenantQueueBacklogObservedAt
+	t.Cleanup(func() {
+		metric.DeleteLabelValues(tenantLabel)
+		prometheus.TenantQueueSize.DeleteLabelValues(tenantLabel, "test-queue", "test-workflow")
+		prometheus.TenantQueueOldestItemAge.DeleteLabelValues(tenantLabel, "test-queue", "test-workflow")
+	})
+
+	started := time.Now().Unix()
+	p.pollTenant(context.Background(), tenant)
+	series := collectGaugeSeries(t, metric, tenantLabel)
+	require.Contains(t, series, "")
+	assert.GreaterOrEqual(t, series[""], float64(started))
+	assert.LessOrEqual(t, series[""], float64(time.Now().Unix()))
+
+	repo.err = context.DeadlineExceeded
+	p.pollTenant(context.Background(), tenant)
+	assert.Empty(t, collectGaugeSeries(t, metric, tenantLabel))
+	assert.Equal(t, map[string]float64{"queue=test-queue,workflow_name=test-workflow": 0},
+		collectGaugeSeries(t, prometheus.TenantQueueSize, tenantLabel))
+
+	repo.err = nil
+	p.pollTenant(context.Background(), tenant)
+	require.Contains(t, collectGaugeSeries(t, metric, tenantLabel), "")
+	p.poll(context.Background(), nil)
+	assert.Empty(t, collectGaugeSeries(t, metric, tenantLabel))
 }
 
 func TestQueueMetricsPollerDropsUnprefixedMetadataKeys(t *testing.T) {
